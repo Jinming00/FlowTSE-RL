@@ -1,0 +1,20 @@
+{
+  "source": "data/VCTK-Corpus-0.92",
+  "noise": "data/wham_noise/tr",
+  "output": "data/VCTK2mix-rltrain",
+  "seed": 42,
+  "mixtures": 20000,
+  "sample_rate": 16000,
+  "enrollment_samples": 48000,
+  "sir_db": [
+    -5,
+    5
+  ],
+  "speech_to_noise_db": [
+    -6,
+    3
+  ],
+  "peak_ceiling": 0.98,
+  "target_rms": 0.1,
+  "microphone": "mic1"
+}

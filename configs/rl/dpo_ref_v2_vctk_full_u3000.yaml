@@ -1,0 +1,77 @@
+seed: 42
+checkpoint: checkpoints/baseline-epoch0460-step465060.ckpt
+baseline_config: ../baseline.yaml
+output_dir: runs/dpo_ref_v2_vctk_full_u3000
+distributed:
+  gpus: 1
+rl:
+  steps: 4
+  prompts_per_batch: 4
+  group_size: 16
+  learning_rate: 5.0e-07
+  gradient_clip: 1.0
+  updates_per_rollout: 2
+  max_updates: 3000
+  save_every: 500
+  start_step: 1
+  window_size: 1
+  noise_level: 0.4
+  calibration_batches: 8
+reward:
+  python: python
+  device: cuda
+  workers: 4
+  dns_model: pretrained/dnsmos/sig_bak_ovr.onnx
+  speaker_model: pretrained/wespeaker/voxceleb_resnet221_LM.onnx
+  weights:
+  - 0.0
+  - 0.15
+  - 0.35
+  - 0.25
+  - 0.25
+  speaker_contrast: true
+  enrollment_reward: false
+  asr:
+    model: pretrained/qwen3-asr
+    reference: clean_crop_asr
+    batch_size: 8
+    max_new_tokens: 128
+    language: English
+  speaker_batch_size: 4
+  estoi: true
+validation:
+  items: 1200
+  every_updates: 500
+  scoring:
+    metrics:
+    - full
+    device: cuda
+    workers: 4
+    dnsmos_workers: 1
+    dnsmos_dir: pretrained/dnsmos
+    qwen_model: pretrained/qwen3-asr
+    wavlm_model: pretrained/wavlm-base-plus-sv
+    wespeaker_model: pretrained/wespeaker/voxceleb_resnet221_LM.onnx
+    wer_reference: transcripts
+    asr_batch_size: 8
+    wespeaker_batch_size: 2
+    wespeaker_workers: 2
+    wespeaker_max_batch_frames: 4000
+train:
+  wandb: false
+  wandb_project: FlowTSE-RL
+  wandb_name: rl-dpo-ref-v2-vctk-full-g16-u3000
+  log_interval: 20
+alternative:
+  reward_scales: configs/rl/scales-reference.json
+  vocoder_batch: 2
+  method: flow_dpo_online
+  candidate_microbatch: 4
+  train_data:
+    train_dirs:
+    - data/VCTK2mix-rltrain/wav16k/min/train
+    metadata_dir: data/VCTK2mix-rltrain/wav16k/min/metadata
+  train_items: 20000
+  parameterization: full
+  beta: 30.0
+  pairs_per_group: 2

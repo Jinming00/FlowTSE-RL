@@ -11,8 +11,102 @@ uses fully bidirectional attention and a frozen BigVGAN decoder.
 
 This is a research implementation inspired by FlowTSE, with a UDiT backbone.
 It is not the authors' official FlowTSE implementation. The repository
-contains supervised training and tested RL primitives; a complete RL trainer
-and reward pipeline are not included.
+includes supervised training and the RL implementations below.
+
+## RL post-training
+
+Run commands from the checkout root on Linux with CUDA and BF16 support.
+Follow Installation and the scoring asset layout below. Put the exported
+epoch-460, step-465060 model at
+`checkpoints/baseline-epoch0460-step465060.ckpt` (a symlink works).
+Set `FLOWTSE_DATA_ROOT` to the directory containing LibriMix and asr_references.
+Weights, audio, pairing files and experiment outputs are external.
+
+### RLOO, A2C+GAE and PPO-Clip
+
+Yuanjin Zheng contributed the shared-initial-noise trainer, temporal critic
+and composite reward in [v2_rl](v2_rl/). Use a training environment with
+PESQ, pystoi and ONNX Runtime GPU installed alongside the core dependencies.
+The default reward uses ESTOI, PESQ, enrollment similarity and DNSMOS.
+Provide BigVGAN, both DNSMOS files and WeSpeaker under `pretrained/`.
+Run once per algorithm with a unique run name:
+
+```bash
+algo=rloo  # or a2c or ppo
+python -m v2_rl.train_rl --algo "$algo" --run-name "$algo-8k" \
+  --budget 8000 --policy-lr 2e-5 --kl-weight 0.005 --prompts 4 --group 4 \
+  --steps 4 --dev-limit 128 --dev-every 1000
+```
+
+These flags override the shorter CLI defaults. The original local training
+YAML was not supplied. [on_policy.yaml](configs/on_policy.yaml) inherits
+the public baseline and assumes train-100 from the original config name.
+The exact original data settings remain unverified. Runs resume from
+`runs_v2/<run-name>/checkpoints/`. Compare fixed 8k checkpoints separately
+from DEV-selected best.pt (PPO selected 6k in the report).
+
+### Strategy comparison
+
+[Recipes](configs/rl/) for Jinming Zhang's experiments use
+`train_rl_preference.py`. Set `reward.python` in each YAML to the absolute
+path of the scoring environment's Python. Full DEV scoring requires all
+scoring assets listed below and dev.json. W&B is off by default.
+Expose exactly the number of GPUs specified by the recipe.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python train_rl_preference.py --config configs/rl/advantageflow_u30000.yaml
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc-per-node=4 train_rl_preference.py --config configs/rl/advantageflow_4gpu_u30000.yaml
+```
+
+| Recipe stem | Training | Report checkpoint or role |
+| --- | --- | --- |
+| advantageflow_4gpu_u30000 | LibriMix LoRA | AF at 18k |
+| advantageflow_u30000 | LibriMix LoRA | single-GPU AF |
+| flow_dpo_u30000 | LibriMix LoRA | offline preference pairs |
+| dpo_ref_v2_vctk_full_u3000 | VCTK full | DPO-ref at 2.5k and 3k |
+| grpo_vctk_full_u10000 | VCTK full | GRPO at 7k |
+| af_vctk_full_u10000 | VCTK full | AF comparison |
+| bon_vctk_full_u10000, rwr_vctk_full_u10000 | VCTK full | Best-of-N and reward-weighted regression |
+
+The three scales files contain fixed TRAIN reward standard deviations.
+VCTK recipes require a separately prepared 20,000-target noisy training
+set in the same CSV layout under `data/VCTK2mix-rltrain/wav16k/min/`
+(train and metadata directories, including the interfering source).
+DEV still uses LibriMix. To generate the train split, set source and noise
+in [generation.json](configs/rl/generation.json) to VCTK 0.92 and WHAM
+training noise, respectively. Run
+`python scripts/generate_vctk_rl.py configs/rl/generation.json` with SciPy,
+NumPy and SoundFile installed. The destination must be new. Generated CSVs
+use absolute paths, so generate in the final location.
+
+For recipes with a nisqa key, provide the NISQA
+repository (revision fe84f0f252abec382b24367d5b22498a7ce34dbb) with
+`nisqa/NISQA_lib.py`, `weights/nisqa.tar` and its dependencies in the
+scoring environment. Set the source directory in reward.nisqa.root.
+ASR rewards use clean-crop ASR references. DEV uses human transcripts.
+
+Checkpoints, logs and validation audio stay under the configured output
+directory. Allow space for optimizer states and all validation rounds.
+Reuse the same recipe and directory to resume. Use a fresh directory for a
+new experiment. The WER in validation logs is a mean of utterance rates.
+The report uses total word edits divided by total reference words.
+
+### Evaluating a policy
+
+Both `infer.py` and `evaluate.py` accept an additional `--rl-checkpoint`.
+Pass the original supervised weights as `--checkpoint`. The loader uses
+the learned policy, excluding any rollout EMA and critic.
+
+```bash
+python evaluate.py --checkpoint checkpoints/baseline-epoch0460-step465060.ckpt \
+  --rl-checkpoint runs_v2/rloo-8k/checkpoints/step-00008000.pt \
+  --split test --steps 4 --output-dir results/rloo-8k
+```
+
+For strategy runs use a file from `runs/<recipe>/checkpoints/`.
+Append the full scoring options below for ASR and speaker metrics.
+The separate compact-model study and matched reward ablation have no
+standalone trainer in this release.
 
 ## Model and recipe
 

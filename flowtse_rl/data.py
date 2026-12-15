@@ -175,6 +175,7 @@ class PrecomputedLibriMixDataset(Dataset):
         self.target_rms = float(audio_config["target_rms"])
         self.segment_seconds = data_config.get("segment_seconds")
         self.enrollment_seconds = tuple(map(float, data_config["enrollment_seconds"]))
+        self.load_interferer = bool(data_config.get("load_interferer", False))
         self.records: list[dict[str, Any]] = []
 
         metadata_dir = Path(metadata_dir)
@@ -207,10 +208,13 @@ class PrecomputedLibriMixDataset(Dataset):
                 if utterance_id not in utterances:
                     continue
                 source_index = utterances.index(utterance_id) + 1
+                other = row.get(f"source_{3-source_index}_path") if len(utterances) == 2 else None
                 self.records.append(
                     {
                         "mixture_id": mixture_id,
                         "utterance_id": utterance_id,
+                        "interferer_path": resolve_audio_path(other, metadata_dir, prefix_map) if other else None,
+                        "noise_path": resolve_audio_path(row["noise_path"], metadata_dir, prefix_map) if row.get("noise_path") else None,
                         "mixture_path": resolve_audio_path(row["mixture_path"], metadata_dir, prefix_map),
                         "source_path": resolve_audio_path(row[f"source_{source_index}_path"], metadata_dir, prefix_map),
                         "length": int(float(row["length"])),
@@ -254,6 +258,18 @@ class PrecomputedLibriMixDataset(Dataset):
             value = torchaudio.functional.resample(value, sample_rate, self.sample_rate)
         return value
 
+    def _enrollment(self, record: dict[str, Any], rng: random.Random) -> tuple[str, torch.Tensor]:
+        # Same RNG calls, in the same order, as the original inline code.
+        enrollment_path, enrollment_source_length = rng.choice(record["enrollment"])
+        maximum_seconds = min(self.enrollment_seconds[1], enrollment_source_length / self.input_sample_rate)
+        enrollment_seconds = rng.uniform(min(self.enrollment_seconds[0], maximum_seconds), maximum_seconds)
+        enrollment_source_samples = round(enrollment_seconds * self.input_sample_rate)
+        enrollment_start = rng.randint(0, max(0, enrollment_source_length - enrollment_source_samples))
+        enrollment = self._read_segment(
+            enrollment_path, enrollment_start, enrollment_start + enrollment_source_samples
+        )
+        return enrollment_path, enrollment * (self.target_rms / rms(enrollment))
+
     def __getitem__(self, index: int) -> dict[str, Any]:
         record = self.records[index]
         rng = self._rng(index)
@@ -269,18 +285,18 @@ class PrecomputedLibriMixDataset(Dataset):
         target = self._read_segment(record["source_path"], start, stop)
         common_length = min(mixture.numel(), target.numel())
         mixture, target = mixture[:common_length], target[:common_length]
-        mixture, components = normalize_mixture(mixture, [target], self.target_rms)
+        components = [target]
+        if self.load_interferer:
+            if not record.get("interferer_path"):
+                raise ValueError(f"No single interferer source for {record['mixture_id']}")
+            interferer = self._read_segment(record["interferer_path"], start, stop)[:common_length]
+            if interferer.numel() < common_length:
+                interferer = torch.nn.functional.pad(interferer, (0, common_length - interferer.numel()))
+            components.append(interferer)
+        mixture, components = normalize_mixture(mixture, components, self.target_rms)
         target = components[0]
 
-        enrollment_path, enrollment_source_length = rng.choice(record["enrollment"])
-        maximum_seconds = min(self.enrollment_seconds[1], enrollment_source_length / self.input_sample_rate)
-        enrollment_seconds = rng.uniform(min(self.enrollment_seconds[0], maximum_seconds), maximum_seconds)
-        enrollment_source_samples = round(enrollment_seconds * self.input_sample_rate)
-        enrollment_start = rng.randint(0, max(0, enrollment_source_length - enrollment_source_samples))
-        enrollment = self._read_segment(
-            enrollment_path, enrollment_start, enrollment_start + enrollment_source_samples
-        )
-        enrollment = enrollment * (self.target_rms / rms(enrollment))
+        enrollment_path, enrollment = self._enrollment(record, rng)
         return {
             "mixture": mixture,
             "target": target,
@@ -290,6 +306,7 @@ class PrecomputedLibriMixDataset(Dataset):
             "mixture_id": record["mixture_id"],
             "utterance_id": record["utterance_id"],
             "record_index": index,
+            **({"interferer": components[1]} if self.load_interferer else {}),
         }
 
 
@@ -299,7 +316,7 @@ def collate_mixtures(items: list[dict[str, Any]]) -> dict[str, Any]:
     enrollment, enrollment_lengths = pad_waveforms([item["enrollment"] for item in items])
     if not torch.equal(mixture_lengths, target_lengths):
         raise RuntimeError("Mixture and target lengths diverged")
-    return {
+    batch = {
         "mixture": mixture,
         "target": target,
         "enrollment": enrollment,
@@ -308,6 +325,16 @@ def collate_mixtures(items: list[dict[str, Any]]) -> dict[str, Any]:
         "enrollment_lengths": enrollment_lengths,
         "metadata": items,
     }
+    has_interferer = ["interferer" in item for item in items]
+    if any(has_interferer):
+        if not all(has_interferer):
+            raise RuntimeError("Interferer waveforms are missing for part of the batch")
+        interferer, interferer_lengths = pad_waveforms([item["interferer"] for item in items])
+        if not torch.equal(mixture_lengths, interferer_lengths):
+            raise RuntimeError("Mixture and interferer lengths diverged")
+        batch["interferer"] = interferer
+        batch["interferer_lengths"] = interferer_lengths
+    return batch
 
 
 class FrameBatchSampler(Sampler[list[int]]):

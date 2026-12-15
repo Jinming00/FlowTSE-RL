@@ -24,3 +24,4 @@ wandb/
 *.tar.gz
 *.tar.zst
 .DS_Store
+runs_v2/

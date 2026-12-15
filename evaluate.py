@@ -21,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--config")
+    parser.add_argument("--rl-checkpoint", type=Path, help="Trusted post-training checkpoint over the SFT model")
     parser.add_argument('--data-root', type=Path, help='Override dataset root; FLOWTSE_DATA_ROOT is also supported')
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--split", choices=["dev", "test"], default="test")
@@ -34,7 +35,7 @@ def main():
     args = parser.parse_args()
     if args.limit < 0:
         parser.error("--limit must be non-negative")
-    module = load_module(args.checkpoint, args.device, args.config, data_root=args.data_root)
+    module = load_module(args.checkpoint, args.device, args.config, data_root=args.data_root, rl_checkpoint=args.rl_checkpoint)
     check_data_paths(module.config, args.split)
     steps, chunk_seconds, chunk_samples = inference_settings(module.config, args.steps, args.chunk_seconds)
     sample_rate = module.config['audio']['sample_rate']
@@ -80,7 +81,8 @@ def main():
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    summary = {"checkpoint": str(Path(args.checkpoint).resolve()), "checkpoint_bytes": Path(args.checkpoint).stat().st_size,
+    summary = {"rl_checkpoint": str(args.rl_checkpoint.resolve()) if args.rl_checkpoint else None,
+               "checkpoint": str(Path(args.checkpoint).resolve()), "checkpoint_bytes": Path(args.checkpoint).stat().st_size,
                "split": args.split, "steps": steps, "chunk_seconds": chunk_seconds,
                "inference_protocol": inference_protocol(module.config),
                "representation": representation(module.config), "sample_rate": sample_rate,

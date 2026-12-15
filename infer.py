@@ -13,7 +13,7 @@ from flowtse_rl.representation import COMPLEX_STFT, representation
 from flowtse_rl.paths import resolve_data_paths
 
 
-def load_module(checkpoint, device, config_path=None, data_root=None):
+def load_module(checkpoint, device, config_path=None, data_root=None, rl_checkpoint=None):
     # A checkpoint carries its exact architecture and frontend configuration.
     # Full locally produced Lightning checkpoints include callback Path objects.
     # Older Lightning does not pass weights_only=False to newer PyTorch; read
@@ -31,7 +31,28 @@ def load_module(checkpoint, device, config_path=None, data_root=None):
     resolve_data_paths(config, data_root)
     module = FlowSystem(config)
     module.load_state_dict(payload["state_dict"], strict=True)
+    if rl_checkpoint:
+        policy = torch.load(rl_checkpoint, map_location="cpu", mmap=True, weights_only=False)
+        apply_policy(module.model, policy)
     return module.eval().to(device)
+
+
+def apply_policy(model, policy):
+    """Load the evaluated policy, excluding the rollout EMA and critic."""
+    from flowtse_rl.rl import inject_lora
+
+    if "model" in policy:
+        model.load_state_dict(policy["model"], strict=True)
+        return
+    if "agent" in policy:
+        adapter, recipe = policy["agent"]["adapter"], policy["recipe"]
+    else:
+        adapter, recipe = policy["adapter"], policy["settings"]["rl"]
+    inject_lora(model, rank=recipe["lora_rank"], alpha=recipe["lora_alpha"])
+    expected = {key for key, param in model.named_parameters() if param.requires_grad}
+    if set(adapter) != expected:
+        raise ValueError("Adapter does not match this separator")
+    model.load_state_dict(adapter, strict=False)
 
 
 @torch.no_grad()
@@ -43,6 +64,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--config")
+    parser.add_argument("--rl-checkpoint", type=Path, help="Trusted post-training checkpoint over the SFT model")
     parser.add_argument("--mixture", required=True)
     parser.add_argument("--enrollment", required=True)
     parser.add_argument("--output", required=True, type=Path)
@@ -51,7 +73,7 @@ def main():
     parser.add_argument("--steps", type=int)
     parser.add_argument("--chunk-seconds", type=float)
     args = parser.parse_args()
-    module = load_module(args.checkpoint, args.device, args.config)
+    module = load_module(args.checkpoint, args.device, args.config, rl_checkpoint=args.rl_checkpoint)
     sample_rate = module.config['audio']['sample_rate']
     waveform = extract(module, load_audio(args.mixture, sample_rate), load_audio(args.enrollment, sample_rate),
                        args.seed, args.steps, args.chunk_seconds)

@@ -1,0 +1,4 @@
+extends: baseline.yaml
+data:
+  train_dirs:
+    - LibriMix/Libri2Mix/wav16k/min/train-100

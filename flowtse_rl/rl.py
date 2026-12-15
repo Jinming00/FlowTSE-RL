@@ -104,10 +104,19 @@ class Transition:
 
 @torch.no_grad()
 def sample_window_sde(model, mixture, enrollment, mixture_lengths, enrollment_lengths,
-                      steps=16, start_step=1, window_size=2, noise_level=0.4, generator=None):
+                      steps=16, start_step=1, window_size=2, noise_level=0.4, generator=None,
+                      shared_noise_group=None):
     if not 1 <= start_step or window_size < 1 or start_step + window_size > steps:
         raise ValueError("SDE window must avoid step zero and fit inside the time grid")
-    state = torch.randn(mixture.shape, device=mixture.device, dtype=torch.float32, generator=generator)
+    if shared_noise_group is None:
+        state = torch.randn(mixture.shape, device=mixture.device, dtype=torch.float32, generator=generator)
+    else:
+        # One initial noise per run of shared_noise_group rows (one prompt's candidates);
+        # the SDE window noise below stays independent per row.
+        if shared_noise_group < 1 or len(mixture) % shared_noise_group:
+            raise ValueError("Shared initial noise needs whole candidate groups")
+        state = torch.randn((len(mixture) // shared_noise_group, *mixture.shape[1:]), device=mixture.device,
+                            dtype=torch.float32, generator=generator).repeat_interleave(shared_noise_group, 0)
     mask = lengths_to_mask(mixture_lengths, mixture.shape[-1])[:, None]
     state = state.masked_fill(~mask, 0)
     records = []
@@ -127,24 +136,40 @@ def sample_window_sde(model, mixture, enrollment, mixture_lengths, enrollment_le
 
 
 def grpo_loss(model, transitions, advantages, mixture, enrollment, mixture_lengths, enrollment_lengths,
-               noise_level=0.4, clip_range=0.2, kl_weight=0.01):
+               noise_level=0.4, clip_range=0.2, kl_weight=0.01,
+               sample_weights=None, loss_scale=1.0, reference_model=None):
     if not transitions:
         raise ValueError("At least one stochastic transition is required")
     if not any(isinstance(layer, LoRALinear) for layer in model.modules()):
-        raise ValueError("This reference implementation requires LoRA on a frozen SFT backbone")
-    losses, ratios, divergences = [], [], []
+        if reference_model is None or reference_model is model or any(p.requires_grad for p in reference_model.parameters()):
+            raise ValueError("Full GRPO requires a separate frozen SFT reference")
+    losses, ratios, divergences, log_deltas = [], [], [], []
     for record in transitions:
         velocity = model(record.state, record.time, enrollment, mixture, mixture_lengths, enrollment_lengths)
         mean, std = sde_stats(record.state, velocity, record.time, record.dt, noise_level)
         new_density = transition_log_density(record.action, mean, std, mixture_lengths)
         ratio = (new_density - record.old_log_density).clamp(-20, 20).exp()
-        with torch.no_grad(), reference_policy(model):
-            reference_velocity = model(record.state, record.time, enrollment, mixture, mixture_lengths, enrollment_lengths)
+        reference = model if reference_model is None else reference_model
+        with torch.no_grad(), reference_policy(reference):
+            reference_velocity = reference(record.state, record.time, enrollment, mixture, mixture_lengths, enrollment_lengths)
             reference_mean, _ = sde_stats(record.state, reference_velocity, record.time, record.dt, noise_level)
         kl = masked_mean((mean - reference_mean).square() / (2 * std.square()), mixture_lengths)
         objective = torch.minimum(ratio * advantages, ratio.clamp(1 - clip_range, 1 + clip_range) * advantages)
-        losses.append((-objective + kl_weight * kl).mean())
+        per_sample = -objective + kl_weight * kl
+        if sample_weights is not None:
+            if sample_weights.shape != advantages.shape:
+                raise ValueError('Expected one eligibility weight per candidate')
+            per_sample = per_sample * sample_weights
+        losses.append(per_sample.mean() * loss_scale)
         ratios.append(ratio.detach().mean())
         divergences.append(kl.detach().mean())
-    return torch.stack(losses).mean(), {"ratio": torch.stack(ratios).mean(), "reference_kl": torch.stack(divergences).mean()}
+        log_deltas.append((new_density - record.old_log_density).detach())
+    deltas = torch.cat(log_deltas)
+    all_ratios = deltas.clamp(-20, 20).exp()
+    return torch.stack(losses).mean(), {
+        "ratio": torch.stack(ratios).mean(), "reference_kl": torch.stack(divergences).mean(),
+        "ratio_min": all_ratios.min(), "ratio_max": all_ratios.max(),
+        "log_ratio_abs_max": deltas.abs().max(),
+        "clip_fraction": ((all_ratios - 1).abs() > clip_range).float().mean(),
+    }
 
